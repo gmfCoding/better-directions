@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 type TransportMode = 'WALKING' | 'TRANSIT' | 'DRIVING' | 'BICYCLING'
 type TransitModeOption = 'ANY' | 'BUS' | 'TRAIN' | 'SUBWAY' | 'TRAM' | 'RAIL'
+type DepartureType = 'leave_now' | 'automatic' | 'depart_at' | 'arrive_by' | 'last_available'
 
 interface RouteStopInput {
   id: number
   location: string
   mode: TransportMode
   transitMode: TransitModeOption
+  departureType: DepartureType
+  departureTime: string
 }
 
 interface LegSummary {
@@ -33,8 +36,8 @@ let nextStopId = 3
 
 const mapElement = ref<HTMLElement | null>(null)
 const stops = ref<RouteStopInput[]>([
-  { id: 1, location: '', mode: 'WALKING', transitMode: 'ANY' },
-  { id: 2, location: '', mode: 'DRIVING', transitMode: 'ANY' },
+  { id: 1, location: '', mode: 'WALKING', transitMode: 'ANY', departureType: 'leave_now', departureTime: '' },
+  { id: 2, location: '', mode: 'DRIVING', transitMode: 'ANY', departureType: 'automatic', departureTime: '' },
 ])
 
 const isLoading = ref(false)
@@ -46,6 +49,9 @@ const totalDuration = ref('')
 const draggingLegId = ref<number | null>(null)
 const dropIndex = ref<number | null>(null)
 
+const stopInputElements = new Map<number, HTMLInputElement>()
+const autocompleteByStopId = new Map<number, google.maps.places.Autocomplete>()
+
 let map: google.maps.Map | null = null
 let directionsService: google.maps.DirectionsService | null = null
 let renderers: google.maps.DirectionsRenderer[] = []
@@ -53,12 +59,41 @@ let markers: google.maps.Marker[] = []
 
 const hasKey = computed(() => Boolean(GOOGLE_MAPS_API_KEY))
 
+function parseTransportMode(value: string): TransportMode {
+  if (value === 'WALKING' || value === 'TRANSIT' || value === 'DRIVING' || value === 'BICYCLING') {
+    return value
+  }
+  return 'WALKING'
+}
+
+function getModeFromPrevious(index: number): TransportMode {
+  if (index <= 0) {
+    return 'WALKING'
+  }
+  return stops.value[index - 1]?.mode ?? 'WALKING'
+}
+
+function setModeFromPrevious(index: number, value: string) {
+  if (index <= 0) {
+    return
+  }
+
+  const previousStop = stops.value[index - 1]
+  if (!previousStop) {
+    return
+  }
+
+  previousStop.mode = parseTransportMode(value)
+}
+
 function addStop(insertAtIndex?: number) {
   const newStop: RouteStopInput = {
     id: nextStopId,
     location: '',
     mode: 'WALKING',
     transitMode: 'ANY',
+    departureType: 'automatic',
+    departureTime: '',
   }
 
   const targetIndex =
@@ -75,6 +110,15 @@ function removeStop(index: number) {
     return
   }
   stops.value.splice(index, 1)
+}
+
+function setStopInputRef(stopId: number, el: HTMLInputElement | null) {
+  if (el) {
+    stopInputElements.set(stopId, el)
+    return
+  }
+
+  stopInputElements.delete(stopId)
 }
 
 function onDragStart(legId: number, event: DragEvent) {
@@ -148,6 +192,46 @@ function stripHtml(value: string): string {
   return parser.parseFromString(value, 'text/html').body.textContent?.trim() ?? value
 }
 
+function syncAutocompleteBindings() {
+  if (!window.google?.maps?.places) {
+    return
+  }
+
+  const activeStopIds = new Set(stops.value.map((stop) => stop.id))
+
+  for (const [stopId, autocomplete] of autocompleteByStopId.entries()) {
+    if (!activeStopIds.has(stopId) || !stopInputElements.has(stopId)) {
+      window.google.maps.event.clearInstanceListeners(autocomplete)
+      autocompleteByStopId.delete(stopId)
+    }
+  }
+
+  for (const stop of stops.value) {
+    const input = stopInputElements.get(stop.id)
+
+    if (!input || autocompleteByStopId.has(stop.id)) {
+      continue
+    }
+
+    const autocomplete = new window.google.maps.places.Autocomplete(input, {
+      fields: ['formatted_address', 'name', 'place_id', 'geometry'],
+      types: ['geocode'],
+    })
+
+    autocomplete.addListener('place_changed', () => {
+      const place = autocomplete.getPlace()
+      const selectedText = place.formatted_address || place.name || input.value.trim()
+      const target = stops.value.find((s) => s.id === stop.id)
+
+      if (target && selectedText) {
+        target.location = selectedText
+      }
+    })
+
+    autocompleteByStopId.set(stop.id, autocomplete)
+  }
+}
+
 function loadGoogleMapsApi(): Promise<void> {
   if (window.google?.maps) {
     return Promise.resolve()
@@ -174,7 +258,7 @@ function loadGoogleMapsApi(): Promise<void> {
 
     const script = document.createElement('script')
     script.id = 'google-maps-sdk'
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${GOOGLE_MAPS_API_KEY}`
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${GOOGLE_MAPS_API_KEY}&libraries=places`
     script.async = true
     script.defer = true
     script.onload = () => resolve()
@@ -187,6 +271,10 @@ function loadGoogleMapsApi(): Promise<void> {
 
 async function ensureMapReady() {
   await loadGoogleMapsApi()
+
+  if (!window.google?.maps?.places && window.google?.maps?.importLibrary) {
+    await window.google.maps.importLibrary('places')
+  }
 
   if (!mapElement.value) {
     throw new Error('Map container is not available')
@@ -293,9 +381,25 @@ async function calculateRoute() {
         travelMode: window.google!.maps.TravelMode[currentStop.mode],
       }
 
-      if (currentStop.mode === 'TRANSIT' && currentStop.transitMode !== 'ANY') {
-        request.transitOptions = {
-          modes: [window.google!.maps.TransitMode[currentStop.transitMode]],
+      if (currentStop.mode === 'TRANSIT') {
+        const transitOpts: google.maps.TransitOptions = {}
+        if (currentStop.transitMode !== 'ANY') {
+          transitOpts.modes = [window.google!.maps.TransitMode[currentStop.transitMode]]
+        }
+        if (currentStop.departureType === 'depart_at' && currentStop.departureTime) {
+          transitOpts.departureTime = new Date(currentStop.departureTime)
+        } else if (currentStop.departureType === 'arrive_by' && currentStop.departureTime) {
+          transitOpts.arrivalTime = new Date(currentStop.departureTime)
+        }
+        if (Object.keys(transitOpts).length > 0) {
+          request.transitOptions = transitOpts
+        }
+      } else if (currentStop.mode === 'DRIVING') {
+        if (currentStop.departureType === 'depart_at' && currentStop.departureTime) {
+          request.drivingOptions = {
+            departureTime: new Date(currentStop.departureTime),
+            trafficModel: window.google!.maps.TrafficModel.BEST_GUESS,
+          }
         }
       }
 
@@ -363,9 +467,45 @@ onMounted(async () => {
 
   try {
     await ensureMapReady()
+    await nextTick()
+    syncAutocompleteBindings()
   } catch (error) {
     mapError.value = error instanceof Error ? error.message : 'Failed to initialize map.'
   }
+})
+
+watch(
+  () => stops.value.map((stop) => stop.id).join(','),
+  async () => {
+    stops.value.forEach((stop, i) => {
+      if (i > 0 && stop.departureType === 'leave_now') {
+        stop.departureType = 'automatic'
+      }
+    })
+
+    if (!hasKey.value) {
+      return
+    }
+
+    try {
+      await ensureMapReady()
+      await nextTick()
+      syncAutocompleteBindings()
+    } catch {
+      // Keep existing map error handling from initial load only.
+    }
+  },
+)
+
+onBeforeUnmount(() => {
+  if (window.google?.maps?.event) {
+    for (const autocomplete of autocompleteByStopId.values()) {
+      window.google.maps.event.clearInstanceListeners(autocomplete)
+    }
+  }
+
+  autocompleteByStopId.clear()
+  stopInputElements.clear()
 })
 </script>
 
@@ -411,10 +551,21 @@ onMounted(async () => {
             <label class="field">
               <span>Location</span>
               <input
+                :ref="(el) => setStopInputRef(stop.id, el as HTMLInputElement | null)"
                 v-model="stop.location"
                 type="text"
                 :placeholder="index === 0 ? 'Journey start location' : `Where stop ${index + 1} is`"
               />
+            </label>
+
+            <label v-if="index > 0" class="field">
+              <span>Mode from previous card</span>
+              <select :value="getModeFromPrevious(index)" @change="setModeFromPrevious(index, ($event.target as HTMLSelectElement).value)">
+                <option value="WALKING">Walk</option>
+                <option value="TRANSIT">Transit</option>
+                <option value="DRIVING">Drive</option>
+                <option value="BICYCLING">Bike</option>
+              </select>
             </label>
 
             <label v-if="index < stops.length - 1" class="field">
@@ -440,6 +591,22 @@ onMounted(async () => {
             </label>
 
             <p v-else class="leg-note">Final stop (no outbound transport mode needed).</p>
+
+            <label class="field">
+              <span>Departure</span>
+              <select v-model="stop.departureType">
+                <option v-if="index === 0" value="leave_now">Leave now</option>
+                <option v-if="index > 0" value="automatic">Automatic</option>
+                <option value="depart_at">Depart at</option>
+                <option value="arrive_by">Arrive by</option>
+                <option value="last_available">Last available</option>
+              </select>
+            </label>
+
+            <label v-if="stop.departureType === 'depart_at' || stop.departureType === 'arrive_by'" class="field">
+              <span>{{ stop.departureType === 'arrive_by' ? 'Arrive by' : 'Depart at' }}</span>
+              <input type="datetime-local" v-model="stop.departureTime" />
+            </label>
 
             <button type="button" class="danger" :disabled="stops.length <= 2" @click="removeStop(index)">
               Remove card

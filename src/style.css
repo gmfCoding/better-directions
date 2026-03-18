@@ -329,6 +329,10 @@ ol li {
   min-height: 580px;
 }
 
+.pac-container {
+  z-index: 2100;
+}
+
 @media (max-width: 1024px) {
   #app {
     padding: 0.55rem;
