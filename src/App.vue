@@ -5,6 +5,14 @@ type TransportMode = 'WALKING' | 'TRANSIT' | 'DRIVING' | 'BICYCLING'
 type TransitModeOption = 'ANY' | 'BUS' | 'TRAIN' | 'SUBWAY' | 'TRAM' | 'RAIL'
 type DepartureType = 'leave_now' | 'automatic' | 'depart_at' | 'arrive_by' | 'last_available'
 
+interface StopState {
+  location: string
+  mode: TransportMode
+  transitMode: TransitModeOption
+  departureType: DepartureType
+  departureTime: string
+}
+
 interface RouteStopInput {
   id: number
   location: string
@@ -24,6 +32,18 @@ interface LegSummary {
   steps: string[]
 }
 
+const BASE_MAP_STYLES: google.maps.MapTypeStyle[] = [
+  {
+    featureType: 'transit',
+    stylers: [{ visibility: 'off' }],
+  },
+  {
+    featureType: 'poi.park',
+    elementType: 'geometry.stroke',
+    stylers: [{ visibility: 'off' }],
+  },
+]
+
 declare global {
   interface Window {
     google?: typeof google
@@ -32,13 +52,27 @@ declare global {
 
 const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined
 let mapsScriptPromise: Promise<void> | null = null
-let nextStopId = 3
+
+const DEFAULT_STOP_STATES: StopState[] = [
+  {
+    location: '',
+    mode: 'WALKING',
+    transitMode: 'ANY',
+    departureType: 'leave_now',
+    departureTime: '',
+  },
+  {
+    location: '',
+    mode: 'DRIVING',
+    transitMode: 'ANY',
+    departureType: 'automatic',
+    departureTime: '',
+  },
+]
 
 const mapElement = ref<HTMLElement | null>(null)
-const stops = ref<RouteStopInput[]>([
-  { id: 1, location: '', mode: 'WALKING', transitMode: 'ANY', departureType: 'leave_now', departureTime: '' },
-  { id: 2, location: '', mode: 'DRIVING', transitMode: 'ANY', departureType: 'automatic', departureTime: '' },
-])
+const stops = ref<RouteStopInput[]>(loadStopsFromUrl())
+let nextStopId = stops.value.reduce((maxStopId, stop) => Math.max(maxStopId, stop.id), 0) + 1
 
 const isLoading = ref(false)
 const mapError = ref('')
@@ -58,6 +92,130 @@ let renderers: google.maps.DirectionsRenderer[] = []
 let markers: google.maps.Marker[] = []
 
 const hasKey = computed(() => Boolean(GOOGLE_MAPS_API_KEY))
+
+function parseTransitMode(value: string): TransitModeOption {
+  if (
+    value === 'ANY' ||
+    value === 'BUS' ||
+    value === 'TRAIN' ||
+    value === 'SUBWAY' ||
+    value === 'TRAM' ||
+    value === 'RAIL'
+  ) {
+    return value
+  }
+  return 'ANY'
+}
+
+function parseDepartureType(value: string): DepartureType {
+  if (
+    value === 'leave_now' ||
+    value === 'automatic' ||
+    value === 'depart_at' ||
+    value === 'arrive_by' ||
+    value === 'last_available'
+  ) {
+    return value
+  }
+  return 'automatic'
+}
+
+function toStopInput(stopState: StopState, index: number): RouteStopInput {
+  return {
+    id: index + 1,
+    ...stopState,
+  }
+}
+
+function normalizeStopState(stopState: StopState, index: number): StopState {
+  if (index > 0 && stopState.departureType === 'leave_now') {
+    return {
+      ...stopState,
+      departureType: 'automatic',
+    }
+  }
+
+  return stopState
+}
+
+function createDefaultStops(): RouteStopInput[] {
+  return DEFAULT_STOP_STATES.map((stopState, index) => toStopInput(stopState, index))
+}
+
+function parseStopState(value: unknown, index: number): StopState | null {
+  if (!value || typeof value !== 'object') {
+    return null
+  }
+
+  const candidate = value as Partial<Record<keyof StopState, unknown>>
+
+  return normalizeStopState(
+    {
+      location: typeof candidate.location === 'string' ? candidate.location : '',
+      mode: parseTransportMode(typeof candidate.mode === 'string' ? candidate.mode : ''),
+      transitMode: parseTransitMode(typeof candidate.transitMode === 'string' ? candidate.transitMode : ''),
+      departureType: parseDepartureType(typeof candidate.departureType === 'string' ? candidate.departureType : ''),
+      departureTime: typeof candidate.departureTime === 'string' ? candidate.departureTime : '',
+    },
+    index,
+  )
+}
+
+function loadStopsFromUrl(): RouteStopInput[] {
+  if (typeof window === 'undefined') {
+    return createDefaultStops()
+  }
+
+  const rawStops = new URLSearchParams(window.location.search).get('stops')
+  if (!rawStops) {
+    return createDefaultStops()
+  }
+
+  try {
+    const parsed = JSON.parse(rawStops) as unknown
+    if (!Array.isArray(parsed)) {
+      return createDefaultStops()
+    }
+
+    const stopStates = parsed
+      .map((stopState, index) => parseStopState(stopState, index))
+      .filter((stopState): stopState is StopState => stopState !== null)
+
+    if (stopStates.length < 2) {
+      return createDefaultStops()
+    }
+
+    return stopStates.map((stopState, index) => toStopInput(stopState, index))
+  } catch {
+    return createDefaultStops()
+  }
+}
+
+function syncStopsToUrl() {
+  if (typeof window === 'undefined') {
+    return
+  }
+
+  const url = new URL(window.location.href)
+  url.searchParams.set(
+    'stops',
+    JSON.stringify(
+      stops.value.map(({ location, mode, transitMode, departureType, departureTime }, index) =>
+        normalizeStopState(
+          {
+            location,
+            mode,
+            transitMode,
+            departureType,
+            departureTime,
+          },
+          index,
+        ),
+      ),
+    ),
+  )
+  window.history.replaceState(null, '', url)
+}
 
 function parseTransportMode(value: string): TransportMode {
   if (value === 'WALKING' || value === 'TRANSIT' || value === 'DRIVING' || value === 'BICYCLING') {
@@ -285,6 +443,7 @@ async function ensureMapReady() {
       center: { lat: 51.5072, lng: -0.1276 },
       zoom: 7,
       mapTypeControl: false,
+      styles: BASE_MAP_STYLES,
       streetViewControl: false,
       fullscreenControl: false,
     })
@@ -495,6 +654,14 @@ watch(
       // Keep existing map error handling from initial load only.
     }
   },
+)
+
+watch(
+  stops,
+  () => {
+    syncStopsToUrl()
+  },
+  { deep: true },
 )
 
 onBeforeUnmount(() => {
