@@ -4,7 +4,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 type TransportMode = 'WALKING' | 'TRANSIT' | 'DRIVING' | 'BICYCLING'
 type TransitModeOption = 'ANY' | 'BUS' | 'TRAIN' | 'SUBWAY' | 'TRAM' | 'RAIL'
 type DepartureType = 'leave_now' | 'automatic' | 'depart_at' | 'arrive_by' | 'last_available'
-
 interface StopState {
   location: string
   mode: TransportMode
@@ -29,6 +28,8 @@ interface LegSummary {
   toAddress: string
   distanceText: string
   durationText: string
+  departureTimeText: string
+  arrivalTimeText: string
   steps: string[]
 }
 
@@ -500,6 +501,125 @@ function formatDuration(seconds: number): string {
   return `${hours}h ${mins}m`
 }
 
+function parseDateTimeLocal(value: string): Date | null {
+  if (!value) {
+    return null
+  }
+
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) {
+    return null
+  }
+
+  return parsed
+}
+
+function formatTimeOfDay(value: Date | null): string {
+  if (!value) {
+    return 'Automatic'
+  }
+
+  return new Intl.DateTimeFormat(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(value)
+}
+
+function deriveLegTimings(cleanedStops: RouteStopInput[], legDurationsSeconds: number[]): {
+  departureTimes: Array<Date | null>
+  arrivalTimes: Array<Date | null>
+} {
+  const legCount = legDurationsSeconds.length
+  const departureTimes: Array<Date | null> = Array.from({ length: legCount }, () => null)
+  const arrivalTimes: Array<Date | null> = Array.from({ length: legCount }, () => null)
+  const hardDepartureTimes: Array<Date | null> = Array.from({ length: legCount }, () => null)
+  const hardArrivalTimes: Array<Date | null> = Array.from({ length: legCount }, () => null)
+
+  const hasExplicitTimeAnchor = cleanedStops.some((stop) => {
+    if (!stop.departureTime) {
+      return false
+    }
+
+    if (stop.departureType !== 'depart_at' && stop.departureType !== 'arrive_by') {
+      return false
+    }
+
+    return parseDateTimeLocal(stop.departureTime) !== null
+  })
+
+  for (let stopIndex = 0; stopIndex < cleanedStops.length; stopIndex += 1) {
+    const stop = cleanedStops[stopIndex]
+
+    if (stop.departureType === 'depart_at' && stop.departureTime && stopIndex < legCount) {
+      const parsed = parseDateTimeLocal(stop.departureTime)
+      if (parsed) {
+        hardDepartureTimes[stopIndex] = parsed
+      }
+      continue
+    }
+
+    if (stop.departureType === 'arrive_by' && stop.departureTime && stopIndex > 0) {
+      const parsed = parseDateTimeLocal(stop.departureTime)
+      if (parsed) {
+        hardArrivalTimes[stopIndex - 1] = parsed
+      }
+      continue
+    }
+
+    if (stop.departureType === 'leave_now' && !hasExplicitTimeAnchor && stopIndex < legCount) {
+      hardDepartureTimes[stopIndex] = new Date()
+    }
+  }
+
+  for (let pass = 0; pass < legCount * 2; pass += 1) {
+    for (let i = 0; i < legCount; i += 1) {
+      if (hardDepartureTimes[i]) {
+        const hardDeparture = hardDepartureTimes[i]!
+        departureTimes[i] = new Date(hardDeparture.getTime())
+      }
+
+      if (hardArrivalTimes[i]) {
+        const hardArrival = hardArrivalTimes[i]!
+        arrivalTimes[i] = new Date(hardArrival.getTime())
+      }
+
+      if (departureTimes[i] && !arrivalTimes[i]) {
+        const departure = departureTimes[i]!
+        arrivalTimes[i] = new Date(departure.getTime() + legDurationsSeconds[i] * 1000)
+      }
+
+      if (arrivalTimes[i] && !departureTimes[i]) {
+        const arrival = arrivalTimes[i]!
+        departureTimes[i] = new Date(arrival.getTime() - legDurationsSeconds[i] * 1000)
+      }
+    }
+
+    for (let i = 0; i < legCount - 1; i += 1) {
+      if (arrivalTimes[i] && !departureTimes[i + 1]) {
+        const arrival = arrivalTimes[i]!
+        departureTimes[i + 1] = new Date(arrival.getTime())
+      }
+
+      if (departureTimes[i + 1] && !arrivalTimes[i]) {
+        const nextDeparture = departureTimes[i + 1]!
+        arrivalTimes[i] = new Date(nextDeparture.getTime())
+      }
+
+      if (departureTimes[i + 1] && !departureTimes[i]) {
+        const nextDeparture = departureTimes[i + 1]!
+        departureTimes[i] = new Date(nextDeparture.getTime() - legDurationsSeconds[i] * 1000)
+      }
+
+      if (arrivalTimes[i] && !arrivalTimes[i + 1]) {
+        const arrival = arrivalTimes[i]!
+        arrivalTimes[i + 1] = new Date(arrival.getTime() + legDurationsSeconds[i + 1] * 1000)
+      }
+    }
+  }
+
+  return { departureTimes, arrivalTimes }
+}
+
 async function calculateRoute() {
   routeError.value = ''
   legSummaries.value = []
@@ -530,6 +650,8 @@ async function calculateRoute() {
     const colors = ['#d1495b', '#edae49', '#00798c', '#30638e', '#3e2f5b', '#556b2f']
     let aggregateMeters = 0
     let aggregateSeconds = 0
+    const legDurationsSeconds: number[] = []
+    const pendingLegSummaries: Omit<LegSummary, 'departureTimeText' | 'arrivalTimeText'>[] = []
 
     for (let i = 0; i < cleanedStops.length - 1; i += 1) {
       const currentStop = cleanedStops[i]
@@ -581,9 +703,11 @@ async function calculateRoute() {
       renderers.push(renderer)
 
       aggregateMeters += toMeters(mainLeg.distance)
-      aggregateSeconds += toSeconds(mainLeg.duration)
+      const legSeconds = toSeconds(mainLeg.duration)
+      aggregateSeconds += legSeconds
+      legDurationsSeconds.push(legSeconds)
 
-      legSummaries.value.push({
+      pendingLegSummaries.push({
         mode: currentStop.mode,
         transitMode: currentStop.transitMode,
         fromAddress: mainLeg.start_address,
@@ -607,6 +731,13 @@ async function calculateRoute() {
         createMarker(mainLeg.end_location, `${i + 1}`)
       }
     }
+
+    const inferredTimes = deriveLegTimings(cleanedStops, legDurationsSeconds)
+    legSummaries.value = pendingLegSummaries.map((summary, index) => ({
+      ...summary,
+      departureTimeText: formatTimeOfDay(inferredTimes.departureTimes[index]),
+      arrivalTimeText: formatTimeOfDay(inferredTimes.arrivalTimes[index]),
+    }))
 
     map!.fitBounds(bounds, 80)
     totalDistance.value = formatDistance(aggregateMeters)
@@ -810,6 +941,7 @@ onBeforeUnmount(() => {
           </h3>
           <p>{{ summary.fromAddress }} to {{ summary.toAddress }}</p>
           <p>{{ summary.distanceText }} • {{ summary.durationText }}</p>
+          <p>Depart: {{ summary.departureTimeText }} • Arrive: {{ summary.arrivalTimeText }}</p>
           <ol>
             <li v-for="(step, stepIndex) in summary.steps" :key="stepIndex">{{ step }}</li>
           </ol>
