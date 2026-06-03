@@ -304,6 +304,14 @@ button:disabled {
   font-size: 0.9rem;
 }
 
+.transit-schedule {
+  color: #1967d2;
+  font-weight: 500;
+  display: flex;
+  gap: 0.7rem;
+  flex-wrap: wrap;
+}
+
 ol {
   margin: 0.56rem 0 0;
   padding-left: 1.1rem;

@@ -30,6 +30,8 @@ interface LegSummary {
   durationText: string
   departureTimeText: string
   arrivalTimeText: string
+  scheduledDepartureText: string | null
+  scheduledArrivalText: string | null
   steps: string[]
 }
 
@@ -525,6 +527,138 @@ function formatTimeOfDay(value: Date | null): string {
   }).format(value)
 }
 
+function formatGoogleTransitTime(value: google.maps.Time | undefined): string | null {
+  if (!value) {
+    return null
+  }
+
+  if (typeof value.text === 'string' && value.text.trim()) {
+    return value.text
+  }
+
+  if (value.value instanceof Date && !Number.isNaN(value.value.getTime())) {
+    return formatTimeOfDay(value.value)
+  }
+
+  return null
+}
+
+function extractTransitSchedule(steps: google.maps.DirectionsStep[]): {
+  scheduledDepartureText: string | null
+  scheduledArrivalText: string | null
+} {
+  const transitSteps = steps.filter((step) => Boolean(step.transit))
+  if (transitSteps.length === 0) {
+    return {
+      scheduledDepartureText: null,
+      scheduledArrivalText: null,
+    }
+  }
+
+  const firstTransitStep = transitSteps[0].transit
+  const lastTransitStep = transitSteps[transitSteps.length - 1].transit
+
+  return {
+    scheduledDepartureText: formatGoogleTransitTime(firstTransitStep?.departure_time),
+    scheduledArrivalText: formatGoogleTransitTime(lastTransitStep?.arrival_time),
+  }
+}
+
+function pickFeasibleTransitSchedule(
+  steps: google.maps.DirectionsStep[],
+  earliestDeparture: Date | null,
+  latestArrival: Date | null,
+): { scheduledDepartureText: string | null; scheduledArrivalText: string | null } {
+  const transitSteps = steps.filter((step) => Boolean(step.transit))
+  if (transitSteps.length === 0) {
+    return {
+      scheduledDepartureText: null,
+      scheduledArrivalText: null,
+    }
+  }
+
+  const departureCandidate =
+    earliestDeparture && !Number.isNaN(earliestDeparture.getTime())
+      ? transitSteps.find((step) => {
+          const dep = step.transit?.departure_time?.value
+          return dep instanceof Date && dep.getTime() >= earliestDeparture.getTime()
+        })
+      : transitSteps[0]
+
+  const arrivalCandidate =
+    latestArrival && !Number.isNaN(latestArrival.getTime())
+      ? [...transitSteps]
+          .reverse()
+          .find((step) => {
+            const arr = step.transit?.arrival_time?.value
+            return arr instanceof Date && arr.getTime() <= latestArrival.getTime()
+          })
+      : transitSteps[transitSteps.length - 1]
+
+  const fallback = extractTransitSchedule(steps)
+
+  return {
+    scheduledDepartureText:
+      formatGoogleTransitTime(departureCandidate?.transit?.departure_time) ??
+      (earliestDeparture ? formatTimeOfDay(earliestDeparture) : fallback.scheduledDepartureText),
+    scheduledArrivalText:
+      formatGoogleTransitTime(arrivalCandidate?.transit?.arrival_time) ??
+      (latestArrival ? formatTimeOfDay(latestArrival) : fallback.scheduledArrivalText),
+  }
+}
+
+async function resolveTransitScheduleForLeg(
+  directionsService: google.maps.DirectionsService,
+  currentStop: RouteStopInput,
+  nextStop: RouteStopInput,
+  inferredDeparture: Date | null,
+  inferredArrival: Date | null,
+): Promise<{ scheduledDepartureText: string | null; scheduledArrivalText: string | null } | null> {
+  const request: google.maps.DirectionsRequest = {
+    origin: currentStop.location,
+    destination: nextStop.location,
+    travelMode: window.google!.maps.TravelMode.TRANSIT,
+  }
+
+  const transitOptions: google.maps.TransitOptions = {}
+  if (currentStop.transitMode !== 'ANY') {
+    transitOptions.modes = [window.google!.maps.TransitMode[currentStop.transitMode]]
+  }
+
+  // Use inferred chain timing so this leg respects downstream constraints.
+  if (inferredArrival) {
+    transitOptions.arrivalTime = inferredArrival
+  } else if (inferredDeparture) {
+    transitOptions.departureTime = inferredDeparture
+  } else {
+    const departAtFromCurrent =
+      currentStop.departureType === 'depart_at' ? parseDateTimeLocal(currentStop.departureTime) : null
+    const arriveByFromNext =
+      nextStop.departureType === 'arrive_by' ? parseDateTimeLocal(nextStop.departureTime) : null
+
+    if (arriveByFromNext) {
+      transitOptions.arrivalTime = arriveByFromNext
+    } else if (departAtFromCurrent) {
+      transitOptions.departureTime = departAtFromCurrent
+    } else if (currentStop.departureType === 'leave_now') {
+      transitOptions.departureTime = new Date()
+    }
+  }
+
+  if (Object.keys(transitOptions).length > 0) {
+    request.transitOptions = transitOptions
+  }
+
+  const result = await directionsService.route(request)
+  const route = result.routes[0]
+  const leg = route?.legs?.[0]
+  if (!leg) {
+    return null
+  }
+
+  return pickFeasibleTransitSchedule(leg.steps, inferredDeparture, inferredArrival)
+}
+
 function deriveLegTimings(cleanedStops: RouteStopInput[], legDurationsSeconds: number[]): {
   departureTimes: Array<Date | null>
   arrivalTimes: Array<Date | null>
@@ -667,11 +801,25 @@ async function calculateRoute() {
         if (currentStop.transitMode !== 'ANY') {
           transitOpts.modes = [window.google!.maps.TransitMode[currentStop.transitMode]]
         }
-        if (currentStop.departureType === 'depart_at' && currentStop.departureTime) {
-          transitOpts.departureTime = new Date(currentStop.departureTime)
-        } else if (currentStop.departureType === 'arrive_by' && currentStop.departureTime) {
-          transitOpts.arrivalTime = new Date(currentStop.departureTime)
+
+        const departAtFromCurrent =
+          currentStop.departureType === 'depart_at' ? parseDateTimeLocal(currentStop.departureTime) : null
+        const arriveByFromNext =
+          nextStop.departureType === 'arrive_by' ? parseDateTimeLocal(nextStop.departureTime) : null
+        const arriveByFromCurrent =
+          currentStop.departureType === 'arrive_by' ? parseDateTimeLocal(currentStop.departureTime) : null
+
+        // Prefer destination "arrive by" for this leg, then fallback to origin card timing.
+        if (arriveByFromNext) {
+          transitOpts.arrivalTime = arriveByFromNext
+        } else if (arriveByFromCurrent) {
+          transitOpts.arrivalTime = arriveByFromCurrent
+        } else if (departAtFromCurrent) {
+          transitOpts.departureTime = departAtFromCurrent
+        } else if (currentStop.departureType === 'leave_now') {
+          transitOpts.departureTime = new Date()
         }
+
         if (Object.keys(transitOpts).length > 0) {
           request.transitOptions = transitOpts
         }
@@ -687,6 +835,7 @@ async function calculateRoute() {
       const result = await directionsService!.route(request)
       const route = result.routes[0]
       const mainLeg = route.legs[0]
+      const transitSchedule = extractTransitSchedule(mainLeg.steps)
 
       const renderer = new window.google!.maps.DirectionsRenderer({
         map,
@@ -714,6 +863,8 @@ async function calculateRoute() {
         toAddress: mainLeg.end_address,
         distanceText: mainLeg.distance?.text ?? '-',
         durationText: mainLeg.duration?.text ?? '-',
+        scheduledDepartureText: currentStop.mode === 'TRANSIT' ? transitSchedule.scheduledDepartureText : null,
+        scheduledArrivalText: currentStop.mode === 'TRANSIT' ? transitSchedule.scheduledArrivalText : null,
         steps: mainLeg.steps.map((step) => stripHtml(step.instructions)),
       })
 
@@ -733,11 +884,54 @@ async function calculateRoute() {
     }
 
     const inferredTimes = deriveLegTimings(cleanedStops, legDurationsSeconds)
-    legSummaries.value = pendingLegSummaries.map((summary, index) => ({
-      ...summary,
-      departureTimeText: formatTimeOfDay(inferredTimes.departureTimes[index]),
-      arrivalTimeText: formatTimeOfDay(inferredTimes.arrivalTimes[index]),
-    }))
+    const transitScheduleOverrides = new Map<
+      number,
+      {
+        scheduledDepartureText: string | null
+        scheduledArrivalText: string | null
+      }
+    >()
+
+    for (let i = 0; i < pendingLegSummaries.length; i += 1) {
+      const summary = pendingLegSummaries[i]
+      if (summary.mode !== 'TRANSIT') {
+        continue
+      }
+
+      const currentStop = cleanedStops[i]
+      const nextStop = cleanedStops[i + 1]
+      if (!currentStop || !nextStop) {
+        continue
+      }
+
+      try {
+        const resolvedSchedule = await resolveTransitScheduleForLeg(
+          directionsService!,
+          currentStop,
+          nextStop,
+          inferredTimes.departureTimes[i],
+          inferredTimes.arrivalTimes[i],
+        )
+
+        if (resolvedSchedule) {
+          transitScheduleOverrides.set(i, resolvedSchedule)
+        }
+      } catch {
+        // Keep fallback schedule from the initial directions result.
+      }
+    }
+
+    legSummaries.value = pendingLegSummaries.map((summary, index) => {
+      const scheduleOverride = transitScheduleOverrides.get(index)
+
+      return {
+        ...summary,
+        departureTimeText: formatTimeOfDay(inferredTimes.departureTimes[index]),
+        arrivalTimeText: formatTimeOfDay(inferredTimes.arrivalTimes[index]),
+        scheduledDepartureText: scheduleOverride?.scheduledDepartureText ?? summary.scheduledDepartureText,
+        scheduledArrivalText: scheduleOverride?.scheduledArrivalText ?? summary.scheduledArrivalText,
+      }
+    })
 
     map!.fitBounds(bounds, 80)
     totalDistance.value = formatDistance(aggregateMeters)
@@ -942,6 +1136,16 @@ onBeforeUnmount(() => {
           <p>{{ summary.fromAddress }} to {{ summary.toAddress }}</p>
           <p>{{ summary.distanceText }} • {{ summary.durationText }}</p>
           <p>Depart: {{ summary.departureTimeText }} • Arrive: {{ summary.arrivalTimeText }}</p>
+          <p
+            v-if="
+              summary.mode === 'TRANSIT' &&
+              (summary.scheduledDepartureText !== null || summary.scheduledArrivalText !== null)
+            "
+            class="transit-schedule"
+          >
+            <span>Schedule Depart: {{ summary.scheduledDepartureText ?? '-' }}</span>
+            <span>Schedule Arrive: {{ summary.scheduledArrivalText ?? '-' }}</span>
+          </p>
           <ol>
             <li v-for="(step, stepIndex) in summary.steps" :key="stepIndex">{{ step }}</li>
           </ol>
